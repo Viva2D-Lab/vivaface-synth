@@ -7,6 +7,7 @@ use glam::Vec3;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
+use vivaface_synth::occluders::{make_glasses_occluder, make_hand_occluder, make_mask_occluder};
 use vivaface_synth::renderer::{CameraParams, HeadlessRenderer};
 use vivaface_synth::sampler::{
     compute_canonical_rot_mat, sample_expression_55, sample_head_centric_gaze,
@@ -28,6 +29,14 @@ struct Cli {
     /// Optional directory containing .hdr/.png/.jpg equirectangular environment maps
     #[arg(long, global = true)]
     hdri_dir: Option<PathBuf>,
+
+    /// Optional directory containing albedo textures (*skin*/*head*/*face* and *eye*/*iris*)
+    #[arg(long, global = true)]
+    textures_dir: Option<PathBuf>,
+
+    /// Disable procedural 3D occluders (glasses, mask, hand)
+    #[arg(long, default_value_t = false, global = true)]
+    no_occluders: bool,
 
     /// Optional JSON file of 108 vertex indices on the head mesh
     #[arg(long, global = true)]
@@ -129,13 +138,73 @@ fn collect_hdris(dir: Option<&Path>) -> Vec<PathBuf> {
     files
 }
 
+fn find_texture_in_dir(dir: &Path, keywords: &[&str]) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    let mut matches = Vec::new();
+    for e in entries.flatten() {
+        let p = e.path();
+        let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+        if !matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "tga" | "webp") {
+            continue;
+        }
+        let name = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if keywords.iter().any(|k| name.contains(k)) {
+            matches.push(p);
+        }
+    }
+    matches.sort();
+    matches.into_iter().next()
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     let mut rng = StdRng::seed_from_u64(cli.seed);
 
+    let mut renderer = HeadlessRenderer::new(cli.size, cli.size)?;
+
+    let skin_tex_id = cli
+        .textures_dir
+        .as_deref()
+        .and_then(|d| find_texture_in_dir(d, &["skin", "head", "face", "albedo", "diffuse"]))
+        .and_then(|p| renderer.upload_texture_from_file(&p).ok());
+
+    let eye_tex_id_file = cli
+        .textures_dir
+        .as_deref()
+        .and_then(|d| find_texture_in_dir(d, &["eye", "iris"]))
+        .and_then(|p| renderer.upload_texture_from_file(&p).ok());
+
     let (mut source, base_prefix): (Box<dyn FaceSource>, &str) = match &cli.source {
-        SourceCmd::Ict { path } => (Box::new(IctSource::load(path)?), "ict_hdri"),
-        SourceCmd::Riglogic { dna } => (Box::new(RigLogicSource::load(dna)?), "mh_rl"),
+        SourceCmd::Ict { path } => {
+            let mut src = IctSource::load(path)?;
+            src.set_skin_texture(skin_tex_id);
+            (Box::new(src), "ict_hdri")
+        }
+        SourceCmd::Riglogic { dna } => {
+            let mut src = RigLogicSource::load(dna)?;
+            let eye_tex_ids = if let Some(id) = eye_tex_id_file {
+                vec![id]
+            } else {
+                // Procedural iris/pupil textures across realistic eye colors
+                let iris_palette: [[u8; 3]; 5] = [
+                    [62, 42, 28],   // dark brown
+                    [112, 74, 42],  // warm brown
+                    [104, 110, 62], // hazel
+                    [72, 118, 158], // blue
+                    [74, 124, 92],  // green
+                ];
+                iris_palette
+                    .into_iter()
+                    .map(|rgb| renderer.create_procedural_eye_texture(rgb))
+                    .collect()
+            };
+            src.set_textures(skin_tex_id, eye_tex_ids);
+            (Box::new(src), "mh_rl")
+        }
         SourceCmd::Glb { path } => (Box::new(GlbSource::load(path)?), "mpfb2"),
         SourceCmd::Smoke => (Box::new(SmokeSource::new()), "smoke"),
     };
@@ -150,7 +219,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let vids_192 = load_vids(cli.vid_file_192.as_deref(), V6_LANDMARK_COUNT)?;
     let hdris = collect_hdris(cli.hdri_dir.as_deref());
 
-    let mut renderer = HeadlessRenderer::new(cli.size, cli.size)?;
     let mut writer = TarShardWriter::new(&cli.out_dir, &prefix, cli.shard_size, cli.jpeg_quality)?;
 
     let t0 = Instant::now();
@@ -163,7 +231,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let gaze = sample_head_centric_gaze(&mut rng);
         let expr55 = sample_expression_55(&mut rng, gaze);
         let r_head_world = sample_head_rotation(&mut rng, cli.neg_extreme);
-        let scene = source.pose_scene(&mut rng, &expr55, r_head_world);
+        let mut scene = source.pose_scene(&mut rng, &expr55, r_head_world);
+
+        if !cli.neg_extreme && !cli.no_occluders {
+            if rng.gen_bool(0.30) {
+                scene
+                    .draw_calls
+                    .extend(make_glasses_occluder(&mut rng, r_head_world));
+            }
+            if rng.gen_bool(0.10) {
+                scene
+                    .draw_calls
+                    .push(make_mask_occluder(&mut rng, r_head_world));
+            }
+            if rng.gen_bool(0.12) {
+                scene
+                    .draw_calls
+                    .push(make_hand_occluder(&mut rng, r_head_world, scene.skin_color));
+            }
+        }
 
         let light_az = rng.gen_range(-1.3..1.3f32);
         let light_el = rng.gen_range(-0.2..0.9f32);
@@ -185,16 +271,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for (cam_name, azim_deg, elev_deg, dist) in CAM_RIG {
             let az = (azim_deg + rng.gen_range(-5.0..5.0)).to_radians();
             let el = (elev_deg + rng.gen_range(-5.0..5.0)).to_radians();
+            // Cover both standard portrait lenses (34-50 deg) and close-up desktop webcams (55-72 deg)
+            let (fov_deg, eff_dist) = if rng.gen_bool(0.35) {
+                (rng.gen_range(55.0..72.0f32), dist * 0.65)
+            } else {
+                (rng.gen_range(34.0..50.0f32), dist)
+            };
             let cam_pos = Vec3::new(
-                dist * el.cos() * az.sin(),
-                dist * el.sin(),
-                dist * el.cos() * az.cos(),
+                eff_dist * el.cos() * az.sin(),
+                eff_dist * el.sin(),
+                eff_dist * el.cos() * az.cos(),
             );
             let cam = CameraParams {
                 position: cam_pos,
                 target: Vec3::ZERO,
                 up: Vec3::Y,
-                fov_y_rad: rng.gen_range(34.0..44.0f32).to_radians(),
+                fov_y_rad: fov_deg.to_radians(),
                 near: 0.05,
                 far: 5.0,
                 light_dir,

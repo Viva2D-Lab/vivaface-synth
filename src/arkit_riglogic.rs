@@ -223,16 +223,15 @@ impl DnaSkeleton {
         for &j in &self.topo_order {
             let row = &joint_outputs[j * stride..(j + 1) * stride];
             let t = self.neutral_t[j] + Vec3::new(row[0], row[1], row[2]);
+            let nr = self.neutral_r_rad[j];
+            let qn = Quat::from_euler(EulerRot::ZYX, nr.z, nr.y, nr.x);
             let (q, s) = if stride == 10 {
-                let nr = self.neutral_r_rad[j];
-                let qn = Quat::from_euler(EulerRot::ZYX, nr.z, nr.y, nr.x);
                 let qd = Quat::from_xyzw(row[3], row[4], row[5], row[6]).normalize();
                 (qn * qd, Vec3::new(1.0 + row[7], 1.0 + row[8], 1.0 + row[9]))
             } else {
-                let r = self.neutral_r_rad[j]
-                    + Vec3::new(row[3], row[4], row[5]) * self.rot_scale;
-                let q = Quat::from_euler(EulerRot::ZYX, r.z, r.y, r.x);
-                (q, Vec3::new(1.0 + row[6], 1.0 + row[7], 1.0 + row[8]))
+                let dr = Vec3::new(row[3], row[4], row[5]) * self.rot_scale;
+                let qd = Quat::from_euler(EulerRot::ZYX, dr.z, dr.y, dr.x);
+                (qn * qd, Vec3::new(1.0 + row[6], 1.0 + row[7], 1.0 + row[8]))
             };
             let local = Mat4::from_scale_rotation_translation(s, q, t);
             let p = self.parents[j] as usize;

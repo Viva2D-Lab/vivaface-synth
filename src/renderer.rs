@@ -44,6 +44,7 @@ impl Vertex {
 struct CameraUniform {
     view_proj: [[f32; 4]; 4],
     inv_view_proj: [[f32; 4]; 4],
+    light_view_proj: [[f32; 4]; 4],
     cam_pos: [f32; 4],
     light_dir: [f32; 4],
     light_color: [f32; 4],
@@ -63,7 +64,8 @@ pub struct MaterialParams {
     pub base_color: [f32; 3],
     pub roughness: f32,
     pub sss_wrap: f32,
-    pub has_albedo_tex: bool,
+    pub albedo_tex_id: Option<usize>,
+    pub is_cavity: bool,
 }
 
 impl Default for MaterialParams {
@@ -72,7 +74,8 @@ impl Default for MaterialParams {
             base_color: [0.76, 0.56, 0.44],
             roughness: 0.48,
             sss_wrap: 0.30,
-            has_albedo_tex: false,
+            albedo_tex_id: None,
+            is_cavity: false,
         }
     }
 }
@@ -160,6 +163,8 @@ pub struct HeadlessRenderer {
     color_view: wgpu::TextureView,
     depth_tex: wgpu::Texture,
     depth_view: wgpu::TextureView,
+    shadow_view: wgpu::TextureView,
+    shadow_sampler: wgpu::Sampler,
     color_readback: wgpu::Buffer,
     depth_readback: wgpu::Buffer,
     color_bytes_per_row: u32,
@@ -168,8 +173,11 @@ pub struct HeadlessRenderer {
     cam_bgl: wgpu::BindGroupLayout,
     mat_bgl: wgpu::BindGroupLayout,
     cam_bg: wgpu::BindGroup,
+    shadow_cam_bg: wgpu::BindGroup,
     sampler: wgpu::Sampler,
     default_white_view: wgpu::TextureView,
+    textures: Vec<wgpu::TextureView>,
+    shadow_pipeline: wgpu::RenderPipeline,
     sky_pipeline: wgpu::RenderPipeline,
     mesh_pipeline: wgpu::RenderPipeline,
     has_hdri: bool,
@@ -254,6 +262,31 @@ impl HeadlessRenderer {
         });
         let depth_view = depth_tex.create_view(&Default::default());
 
+        let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("shadow_map"),
+            size: wgpu::Extent3d {
+                width: 1024,
+                height: 1024,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: depth_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let shadow_view = shadow_tex.create_view(&Default::default());
+        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("shadow_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+
         let color_bytes_per_row = align_copy_bytes(width * 4);
         let depth_bytes_per_row = align_copy_bytes(width * 4);
 
@@ -335,6 +368,22 @@ impl HeadlessRenderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
             ],
         });
 
@@ -380,6 +429,14 @@ impl HeadlessRenderer {
                     binding: 2,
                     resource: wgpu::BindingResource::Sampler(&sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&shadow_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(&shadow_sampler),
+                },
             ],
         });
 
@@ -388,10 +445,70 @@ impl HeadlessRenderer {
             source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
         });
 
+        let shadow_cam_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("shadow_cam_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+
+        let shadow_cam_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("shadow_cam_bg"),
+            layout: &shadow_cam_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: cam_buf.as_entire_binding(),
+            }],
+        });
+
+        let shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("shadow_layout"),
+            bind_group_layouts: &[&shadow_cam_bgl],
+            push_constant_ranges: &[],
+        });
+
         let sky_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("sky_layout"),
             bind_group_layouts: &[&cam_bgl],
             push_constant_ranges: &[],
+        });
+
+        let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("shadow_pipeline"),
+            layout: Some(&shadow_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_shadow"),
+                buffers: &[Vertex::desc()],
+                compilation_options: Default::default(),
+            },
+            fragment: None,
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState {
+                    constant: 2,
+                    slope_scale: 2.0,
+                    clamp: 0.0,
+                },
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
         });
 
         let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -477,6 +594,8 @@ impl HeadlessRenderer {
             color_view,
             depth_tex,
             depth_view,
+            shadow_view,
+            shadow_sampler,
             color_readback,
             depth_readback,
             color_bytes_per_row,
@@ -485,12 +604,100 @@ impl HeadlessRenderer {
             cam_bgl,
             mat_bgl,
             cam_bg,
+            shadow_cam_bg,
             sampler,
             default_white_view,
+            textures: Vec::new(),
+            shadow_pipeline,
             sky_pipeline,
             mesh_pipeline,
             has_hdri: false,
         })
+    }
+
+    /// Upload raw sRGB RGBA8 pixels and return a texture handle for `MaterialParams::albedo_tex_id`.
+    pub fn upload_texture_rgba(&mut self, rgba: &[u8], w: u32, h: u32) -> usize {
+        let tex = self.device.create_texture_with_data(
+            &self.queue,
+            &wgpu::TextureDescriptor {
+                label: Some("albedo_tex"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            rgba,
+        );
+        let id = self.textures.len();
+        self.textures.push(tex.create_view(&Default::default()));
+        id
+    }
+
+    /// Load an albedo texture from an image file (`.png`, `.jpg`, etc.).
+    pub fn upload_texture_from_file(&mut self, path: impl AsRef<Path>) -> Result<usize, String> {
+        let img = image::open(path.as_ref())
+            .map_err(|e| format!("open texture {} failed: {e}", path.as_ref().display()))?;
+        let rgba = img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        Ok(self.upload_texture_rgba(rgba.as_raw(), w, h))
+    }
+
+    /// Generate a procedural 256x256 eyeball albedo texture (sclera + limbal ring + iris + black pupil)
+    /// centered at UV `(0.5, 0.5)` so gaze supervision always has visible iris/pupil contrast.
+    pub fn create_procedural_eye_texture(&mut self, iris_rgb: [u8; 3]) -> usize {
+        let size = 256u32;
+        let mut rgba = vec![0u8; (size * size * 4) as usize];
+        for y in 0..size {
+            let fy = (y as f32 + 0.5) / size as f32 - 0.5;
+            for x in 0..size {
+                let fx = (x as f32 + 0.5) / size as f32 - 0.5;
+                let r = (fx * fx + fy * fy).sqrt();
+                let angle = fy.atan2(fx);
+
+                let rgb = if r < 0.085 {
+                    // Pitch-black pupil
+                    [10u8, 10, 12]
+                } else if r < 0.21 {
+                    // Iris with subtle radial fiber variation + dark limbal ring
+                    let t = (r - 0.085) / (0.21 - 0.085);
+                    let fiber = 0.88 + 0.12 * (angle * 24.0).sin() * (angle * 9.0).cos();
+                    let limbal = if t > 0.78 {
+                        1.0 - ((t - 0.78) / 0.22) * 0.55
+                    } else {
+                        1.0
+                    };
+                    let s = fiber * limbal;
+                    [
+                        (iris_rgb[0] as f32 * s).clamp(0.0, 255.0) as u8,
+                        (iris_rgb[1] as f32 * s).clamp(0.0, 255.0) as u8,
+                        (iris_rgb[2] as f32 * s).clamp(0.0, 255.0) as u8,
+                    ]
+                } else {
+                    // Sclera with slight warm tint toward periphery
+                    let edge = ((r - 0.21) / 0.35).clamp(0.0, 1.0);
+                    [
+                        (236.0 - 12.0 * edge) as u8,
+                        (230.0 - 24.0 * edge) as u8,
+                        (224.0 - 28.0 * edge) as u8,
+                    ]
+                };
+
+                let off = ((y * size + x) * 4) as usize;
+                rgba[off] = rgb[0];
+                rgba[off + 1] = rgb[1];
+                rgba[off + 2] = rgb[2];
+                rgba[off + 3] = 255;
+            }
+        }
+        self.upload_texture_rgba(&rgba, size, size)
     }
 
     /// Upload a Radiance `.hdr` (or `.png`/`.jpg`) equirectangular environment map.
@@ -534,6 +741,14 @@ impl HeadlessRenderer {
                     binding: 2,
                     resource: wgpu::BindingResource::Sampler(&self.sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&self.shadow_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(&self.shadow_sampler),
+                },
             ],
         });
         self.has_hdri = true;
@@ -547,9 +762,16 @@ impl HeadlessRenderer {
         let view_proj = proj * view;
         let inv_view_proj = view_proj.inverse();
 
+        let l_dir = camera.light_dir.normalize_or_zero();
+        let l_up = if l_dir.y.abs() > 0.95 { Vec3::Z } else { Vec3::Y };
+        let light_view = Mat4::look_at_rh(l_dir * 0.65, Vec3::ZERO, l_up);
+        let light_proj = Mat4::orthographic_rh(-0.26, 0.26, -0.26, 0.26, 0.05, 1.5);
+        let light_view_proj = light_proj * light_view;
+
         let cam_u = CameraUniform {
             view_proj: view_proj.to_cols_array_2d(),
             inv_view_proj: inv_view_proj.to_cols_array_2d(),
+            light_view_proj: light_view_proj.to_cols_array_2d(),
             cam_pos: [camera.position.x, camera.position.y, camera.position.z, 1.0],
             light_dir: [
                 camera.light_dir.x,
@@ -608,8 +830,8 @@ impl HeadlessRenderer {
                 roughness_sss: [
                     c.material.roughness,
                     c.material.sss_wrap,
-                    0.0,
-                    if c.material.has_albedo_tex { 1.0 } else { 0.0 },
+                    if c.material.is_cavity { 1.0 } else { 0.0 },
+                    if c.material.albedo_tex_id.is_some() { 1.0 } else { 0.0 },
                 ],
             };
             let mb = self
@@ -619,6 +841,11 @@ impl HeadlessRenderer {
                     contents: bytemuck::bytes_of(&mat_u),
                     usage: wgpu::BufferUsages::UNIFORM,
                 });
+            let tex_view = c
+                .material
+                .albedo_tex_id
+                .and_then(|id| self.textures.get(id))
+                .unwrap_or(&self.default_white_view);
             let mbg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("mat_bg"),
                 layout: &self.mat_bgl,
@@ -629,7 +856,7 @@ impl HeadlessRenderer {
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&self.default_white_view),
+                        resource: wgpu::BindingResource::TextureView(tex_view),
                     },
                 ],
             });
@@ -642,6 +869,32 @@ impl HeadlessRenderer {
                 label: Some("frame_encoder"),
             });
 
+        // Pass 0: directional shadow depth map
+        {
+            let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("shadow_pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadow_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            spass.set_pipeline(&self.shadow_pipeline);
+            spass.set_bind_group(0, &self.shadow_cam_bg, &[]);
+            for (vb, ib, idx_count, _) in &gpu_draws {
+                spass.set_vertex_buffer(0, vb.slice(..));
+                spass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                spass.draw_indexed(0..*idx_count, 0, 0..1);
+            }
+        }
+
+        // Pass 1: skybox + lit meshes with PCF shadow & cavity AO
         {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("main_pass"),

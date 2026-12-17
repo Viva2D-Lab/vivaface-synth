@@ -15,6 +15,7 @@ pub struct PosedScene {
     pub draw_calls: Vec<DrawCall>,
     /// Primary head mesh vertices in world space (for landmark projection).
     pub head_world_verts: Vec<Vec3>,
+    pub skin_color: [f32; 3],
     pub has_bs: bool,
     pub has_gaze: bool,
 }
@@ -44,13 +45,20 @@ fn canon_bs_name(name: &str) -> String {
     }
 }
 
-fn random_skin_material(rng: &mut dyn rand::RngCore) -> MaterialParams {
-    let tone: f32 = rng.gen_range(0.0..1.0);
+fn random_skin_material(rng: &mut dyn rand::RngCore, albedo_tex_id: Option<usize>) -> MaterialParams {
+    let base_color = if albedo_tex_id.is_some() {
+        let s: f32 = rng.gen_range(0.88..1.05);
+        [s, s * rng.gen_range(0.96..1.02), s * rng.gen_range(0.94..1.02)]
+    } else {
+        let tone: f32 = rng.gen_range(0.0..1.0);
+        [0.30 + 0.48 * tone, 0.20 + 0.36 * tone, 0.14 + 0.28 * tone]
+    };
     MaterialParams {
-        base_color: [0.30 + 0.48 * tone, 0.20 + 0.36 * tone, 0.14 + 0.28 * tone],
+        base_color,
         roughness: rng.gen_range(0.38..0.58),
         sss_wrap: rng.gen_range(0.22..0.38),
-        has_albedo_tex: false,
+        albedo_tex_id,
+        is_cavity: false,
     }
 }
 
@@ -67,6 +75,7 @@ pub struct IctSource {
     scale: f32,
     pos_buf: Vec<[f32; 3]>,
     nrm_buf: Vec<[f32; 3]>,
+    skin_tex_id: Option<usize>,
 }
 
 impl IctSource {
@@ -130,7 +139,12 @@ impl IctSource {
             scale,
             pos_buf: vec![[0.0; 3]; n],
             nrm_buf: vec![[0.0; 3]; n],
+            skin_tex_id: None,
         })
+    }
+
+    pub fn set_skin_texture(&mut self, tex_id: Option<usize>) {
+        self.skin_tex_id = tex_id;
     }
 }
 
@@ -170,15 +184,19 @@ impl FaceSource for IctSource {
             });
         }
 
+        let skin_mat = random_skin_material(rng, self.skin_tex_id);
+        let skin_color = skin_mat.base_color;
         PosedScene {
             draw_calls: vec![DrawCall {
                 vertices,
                 indices: self.tri_indices.clone(),
-                material: random_skin_material(rng),
+                material: skin_mat,
             }],
             head_world_verts,
+            skin_color,
             has_bs: true,
-            has_gaze: true,
+            // ICT-FaceKit is a single head shell without separate textured eyeballs.
+            has_gaze: false,
         }
     }
 }
@@ -204,8 +222,11 @@ pub struct RigLogicSource {
     skeleton: DnaSkeleton,
     meshes: Vec<DnaMeshCache>,
     head_mesh_idx: usize,
+    has_eye_mesh: bool,
     pivot: Vec3,
     unit_scale: f32,
+    skin_tex_id: Option<usize>,
+    eye_tex_ids: Vec<usize>,
 }
 
 impl RigLogicSource {
@@ -318,6 +339,10 @@ impl RigLogicSource {
 
         let head = &meshes[head_mesh_idx];
         let pivot = head.neutral.iter().copied().sum::<Vec3>() / (head.neutral.len().max(1) as f32);
+        let has_eye_mesh = meshes.iter().any(|m| {
+            let l = m.name.to_ascii_lowercase();
+            l.contains("eye") && !l.contains("lash")
+        });
 
         Ok(Self {
             _rl: rl,
@@ -326,9 +351,17 @@ impl RigLogicSource {
             skeleton,
             meshes,
             head_mesh_idx,
+            has_eye_mesh,
             pivot,
             unit_scale,
+            skin_tex_id: None,
+            eye_tex_ids: Vec::new(),
         })
+    }
+
+    pub fn set_textures(&mut self, skin_tex_id: Option<usize>, eye_tex_ids: Vec<usize>) {
+        self.skin_tex_id = skin_tex_id;
+        self.eye_tex_ids = eye_tex_ids;
     }
 }
 
@@ -365,7 +398,13 @@ impl FaceSource for RigLogicSource {
         let joint_out = self.inst.joint_outputs().to_vec();
         let bs_out = self.inst.blendshape_outputs().to_vec();
         let skin_mats = self.skeleton.compute_skin_matrices(&joint_out);
-        let skin_mat = random_skin_material(rng);
+        let skin_mat = random_skin_material(rng, self.skin_tex_id);
+        let skin_color = skin_mat.base_color;
+        let eye_tex_id = if self.eye_tex_ids.is_empty() {
+            None
+        } else {
+            Some(self.eye_tex_ids[rng.gen_range(0..self.eye_tex_ids.len())])
+        };
 
         let mut draw_calls = Vec::with_capacity(self.meshes.len());
         let mut head_world_verts = Vec::new();
@@ -416,17 +455,27 @@ impl FaceSource for RigLogicSource {
             let lname = mc.name.to_ascii_lowercase();
             let material = if lname.contains("eye") && !lname.contains("lash") {
                 MaterialParams {
-                    base_color: [0.88, 0.86, 0.84],
+                    base_color: if eye_tex_id.is_some() {
+                        [1.0, 1.0, 1.0]
+                    } else {
+                        [0.88, 0.86, 0.84]
+                    },
                     roughness: 0.08,
                     sss_wrap: 0.0,
-                    has_albedo_tex: false,
+                    albedo_tex_id: eye_tex_id,
+                    is_cavity: false,
                 }
-            } else if lname.contains("teeth") {
+            } else if lname.contains("teeth")
+                || lname.contains("mouth")
+                || lname.contains("tongue")
+                || lname.contains("gum")
+            {
                 MaterialParams {
                     base_color: [0.86, 0.83, 0.76],
                     roughness: 0.22,
                     sss_wrap: 0.0,
-                    has_albedo_tex: false,
+                    albedo_tex_id: None,
+                    is_cavity: true,
                 }
             } else {
                 skin_mat.clone()
@@ -445,8 +494,10 @@ impl FaceSource for RigLogicSource {
         PosedScene {
             draw_calls,
             head_world_verts,
+            skin_color,
             has_bs: true,
-            has_gaze: true,
+            // Only emit gaze supervision when textured eyeballs (with iris/pupil) are rendered.
+            has_gaze: self.has_eye_mesh && eye_tex_id.is_some(),
         }
     }
 }
@@ -542,13 +593,16 @@ impl FaceSource for GlbSource {
                 uv: self.uvs[i],
             });
         }
+        let skin_mat = random_skin_material(rng, None);
+        let skin_color = skin_mat.base_color;
         PosedScene {
             draw_calls: vec![DrawCall {
                 vertices,
                 indices: self.indices.clone(),
-                material: random_skin_material(rng),
+                material: skin_mat,
             }],
             head_world_verts,
+            skin_color,
             has_bs: false,
             has_gaze: false,
         }
@@ -636,15 +690,18 @@ impl FaceSource for SmokeSource {
                 uv: self.uvs[i],
             });
         }
+        let skin_mat = random_skin_material(rng, None);
+        let skin_color = skin_mat.base_color;
         PosedScene {
             draw_calls: vec![DrawCall {
                 vertices,
                 indices: self.indices.clone(),
-                material: random_skin_material(rng),
+                material: skin_mat,
             }],
             head_world_verts,
+            skin_color,
             has_bs: true,
-            has_gaze: true,
+            has_gaze: false,
         }
     }
 }
