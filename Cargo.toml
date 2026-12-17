@@ -1,0 +1,22 @@
+[package]
+name = "vivaface-synth"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/Viva2D-Lab/vivaface-synth"
+description = "Headless wgpu synthetic face dataset generator for VivaFace"
+
+[dependencies]
+bytemuck = { version = "1.21", features = ["derive"] }
+clap = { version = "4.5", features = ["derive"] }
+glam = "0.29"
+gltf = "1.4"
+ict-facekit = { git = "https://github.com/Viva2D-Lab/ict-facekit-rs.git", features = ["rayon"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "hdr"] }
+openriglogic = { git = "https://github.com/Viva2D-Lab/openriglogic-rs.git" }
+pollster = "0.4"
+rand = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tar = "0.4"
+wgpu = "24"
